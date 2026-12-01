@@ -97,7 +97,7 @@ with open('/path/to/some/deidentification_report.html', 'w', encoding='utf-8') a
 `collect_value_diffs`) to get a report that lists only the names of the scrubbed
 header fields.
 
-> **Warning:** a report built with `value_diffs` reproduces the *original* clinical-note text, since the struck-through spans are the PHI itself.
+> **Warning:** a report built with `value_diffs` reproduces the *original* clinical-note text.
 
 ### One report for a whole series (multiple images)
 
