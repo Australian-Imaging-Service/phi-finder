@@ -1,0 +1,24 @@
+{
+  "creators": [
+    {
+      "affiliation": "School of Computing, Macquarie University",
+      "name": "Faustini, Pedro",
+      "orcid": "0000-0002-9961-1252"
+    },
+    {
+      "affiliation": "Department of Biomedical Engineering, University of Sydney and Australian National Imaging Facility",
+      "name": "Close, Thomas G.",
+      "orcid": "0000-0002-4160-2134"
+    }
+  ],
+  "description": "Collection of tools to check uploaded scans and records for identifiable data.",
+  "keywords": [
+    "anonymisation",
+    "dicom",
+    "clinical data",
+    "PHI",
+    "de-identification"
+  ],
+  "license": "Apache-2.0",
+  "upload_type": "software"
+}
