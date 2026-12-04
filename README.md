@@ -218,3 +218,7 @@ or `"NER Only"`) falls back to the Presidio/GLiNER pipeline.
 > **Note:** `use_case` only controls how the **headers** are handled. Burned-in
 > pixel PHI is still redacted only when an `image_redactor` is passed, exactly
 > as in the examples above.
+
+## License
+
+This project is licensed under the [Apache License 2.0](LICENSE).
