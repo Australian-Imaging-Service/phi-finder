@@ -11,7 +11,7 @@
       "orcid": "0000-0002-4160-2134"
     }
   ],
-  "description": "Collection of tools to check uploaded scans and records for identifiable data.",
+  "description": "Tools to check uploaded scans and records for identifiable data using automatic detection of free-text.",
   "keywords": [
     "anonymisation",
     "dicom",
