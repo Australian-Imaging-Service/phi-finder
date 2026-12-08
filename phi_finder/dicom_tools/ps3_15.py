@@ -943,6 +943,16 @@ def _apply(ds: dicom.dataset.Dataset, anonymised_headers: list,
         anonymised_headers.append(record)
 
 
+# Attributes PS3.15 E.1.1 requires a de-identifier to set on every file it
+# processes, recording that (and how) it was de-identified.
+_MARKING_TAGS = (
+    0x00120062,  # Patient Identity Removed
+    0x00120063,  # De-identification Method
+    0x00120064,  # De-identification Method Code Sequence
+    0x00280303,  # Longitudinal Temporal Information Modified
+)
+
+
 def _code_item(code_value: str, code_meaning: str) -> dicom.dataset.Dataset:
     """Builds a DCM-scheme code item for De-identification Method Code Sequence."""
     item = dicom.dataset.Dataset()
@@ -975,8 +985,10 @@ def apply_basic_profile(ds: dicom.dataset.Dataset,
         The DICOM dataset to de-identify in-place.
 
     anonymised_headers : list, optional
-        If given, a record {"tag", "name"} is appended for every element an
-        action was applied to.
+        If given, a record {"tag", "name", "source"} is appended for every
+        element an action was applied to, and for every de-identification
+        marking attribute (``_MARKING_TAGS``) the file already held with a
+        different value, which the marking replaces.
 
     retain_patient_characteristics : bool, optional (default False)
         If True, applies the Retain Patient Characteristics Option
@@ -997,6 +1009,10 @@ def apply_basic_profile(ds: dicom.dataset.Dataset,
     if anonymised_headers is None:
         anonymised_headers = []
     _apply(ds, anonymised_headers, retain_patient_characteristics, scan_private)
+    # The marking below overwrites whatever these attributes held, e.g. the
+    # codes of an earlier de-identification. Kept to compare afterwards, so a
+    # value the marking replaced is credited to the profile like any other.
+    marked_before = {tag: ds[tag].value for tag in _MARKING_TAGS if tag in ds}
     ds.PatientIdentityRemoved = "YES"
     # Dates and times are zeroed, dummied or removed by the profile (no
     # Retain Longitudinal Temporal Information option is supported), which
@@ -1011,6 +1027,11 @@ def apply_basic_profile(ds: dicom.dataset.Dataset,
     else:
         ds.DeidentificationMethod = "PS3.15 E.1 Basic Application Level Confidentiality Profile"
     ds.DeidentificationMethodCodeSequence = method_codes
+    for tag, before in marked_before.items():
+        if ds[tag].value != before:
+            elem = ds[tag]
+            anonymised_headers.append(
+                {"tag": str(elem.tag), "name": elem.name, "source": SOURCE_PS3_15})
     # Group 0002 lives in file_meta, outside the main dataset walk; keep the
     # Media Storage SOP Instance UID consistent with the replaced SOP Instance UID.
     if getattr(ds, "file_meta", None) is not None and "SOPInstanceUID" in ds:

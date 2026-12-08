@@ -526,3 +526,59 @@ def test_build_html_report_omits_run_settings_when_not_given():
 
 def test_phi_finder_version_is_reported():
     assert html_report.phi_finder_version() not in ("", None)
+
+
+def test_collect_value_diffs_rule_path_ignores_item_index():
+    # The same field in different sequence items gets one rule path, so it is
+    # one rule however many items a file has.
+    ds = pydicom.Dataset()
+    items = []
+    for name in ("Alice", "Bob"):
+        item = pydicom.Dataset()
+        item.add_new(0x001021B0, "LT", name)
+        items.append(item)
+    ds.add_new(0x00081115, "SQ", pydicom.Sequence(items))
+
+    snapshot = html_report.snapshot_values(ds)
+    for item in ds[0x00081115].value:
+        item[0x001021B0].value = "XXXX"
+    diffs = html_report.collect_value_diffs(snapshot, ds)
+
+    assert len(diffs) == 2
+    assert {d["location"] for d in diffs} == {
+        "Referenced Series Sequence [0] > Additional Patient History",
+        "Referenced Series Sequence [1] > Additional Patient History",
+    }
+    assert {d["rule_path"] for d in diffs} == {"(0008,1115)/(0010,21B0)"}
+    assert {d["rule_location"] for d in diffs} == {
+        "Referenced Series Sequence > Additional Patient History"
+    }
+
+
+def test_replaced_marking_codes_are_credited_to_ps3_15(monkeypatch):
+    # The values inside a replaced De-identification Method Code Sequence
+    # take their provenance from the sequence the profile rewrote.
+    ds = pydicom.dcmread(get_testdata_files("CT_small.dcm")[0])
+    old = pydicom.Dataset()
+    old.CodeValue = "113101"
+    old.CodingSchemeDesignator = "DCM"
+    old.CodingSchemeVersion = "01"
+    old.CodeMeaning = "Clean Pixel Data Option"
+    ds.DeidentificationMethodCodeSequence = pydicom.Sequence([old])
+
+    class _NoEntities:  # stands in for Presidio, as above
+        def analyze(self, text, **kwargs):
+            return []
+
+    monkeypatch.setattr(
+        anonymise_dicom, "_build_presidio_analyser",
+        lambda score_threshold, spacy_model_name: _NoEntities(),
+    )
+    snapshot = html_report.snapshot_values(ds)
+    anonymised = anonymise_dicom.anonymise_image(
+        ds, use_case="dicom_default", spacy_model_name="en_core_web_sm")
+    diffs = html_report.collect_value_diffs(snapshot, anonymised)
+
+    marking = [d for d in diffs if d["rule_path"].startswith("(0012,0064)/")]
+    assert {d["name"] for d in marking} >= {"Code Meaning", "Code Value"}
+    assert all(d["source"] == ps3_15.SOURCE_PS3_15 for d in marking)

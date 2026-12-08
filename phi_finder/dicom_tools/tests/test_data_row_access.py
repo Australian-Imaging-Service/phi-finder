@@ -1,4 +1,5 @@
 import functools
+import json
 import numpy as np
 import pytest
 from pathlib import Path
@@ -159,6 +160,16 @@ def test_pipeline_generates_report(data_row: DataRow):
     assert "<h2>Run settings</h2>" in contents
     assert html_report.phi_finder_version() in contents
     assert "en_core_web_sm" in contents
+
+    # The machine-readable summary is uploaded next to it, from the same run.
+    summary_entry = data_row.entry("deidentification_summary@deidentified")
+    summary = summary_entry.item.read_contents()
+    if isinstance(summary, bytes):
+        summary = summary.decode("utf-8")
+    summary = json.loads(summary)
+    assert summary["session_id"] == data_row.id
+    assert summary["run_id"] and summary["run_id"] in contents
+    assert all({"key", "n_values", "samples"} <= set(r) for r in summary["rules"])
 
     # Re-running the pipeline re-uses the report entry rather than duplicating it.
     utils.deidentify_dicom_files(data_row,

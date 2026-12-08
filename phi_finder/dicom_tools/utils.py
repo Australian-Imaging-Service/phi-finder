@@ -1,5 +1,6 @@
 import gc
 import tempfile
+import uuid
 from pathlib import Path
 
 import pydicom
@@ -11,6 +12,7 @@ from presidio_anonymizer import AnonymizerEngine
 from presidio_image_redactor import DicomImageRedactorEngine, ImageAnalyzerEngine, ContrastSegmentedImageEnhancer
 
 from phi_finder.dicom_tools import anonymise_dicom, html_report, ps3_15
+from phi_finder.reporting import session_summary
 
 
 def _log_session(data_row: DataRow, key: str, message: str) -> None:
@@ -123,10 +125,13 @@ def _run_settings(analyser: AnalyzerEngine | None,
     Returns
     -------
     dict
-        The ``run_settings`` for ``html_report.build_html_report``.
+        The ``run_settings`` for ``html_report.build_html_report``. Its
+        ``"run_id"`` is new on every call, so the report and summary of one
+        run can be matched to each other and told apart from any other run's.
     """
     not_used = "not used"
     return {
+        "run_id": uuid.uuid4().hex,
         "phi_finder_version": html_report.phi_finder_version(),
         "spacy_model": spacy_model_name if analyser is not None else not_used,
         "gliner_model": (anonymise_dicom.GLINER_MODEL_NAME
@@ -307,15 +312,25 @@ def deidentify_dicom_files(data_row: DataRow,
 
     # 6. Building and uploading de-identification report for the whole session.
     if not dry_run:
+        run_settings = _run_settings(analyser, gliner_pii, score_threshold,
+                                     spacy_model_name, destroy_pixels)
         report_html = html_report.build_html_report(
             report_headers, n_images,
             session_id=data_row.id, use_case=use_case,
             value_diffs=list(value_diffs.values()),
-            run_settings=_run_settings(analyser, gliner_pii, score_threshold,
-                                       spacy_model_name, destroy_pixels),
+            run_settings=run_settings,
         )
         html_report.save_html_report(data_row, report_html)
         _log_session(data_row, "debug-dump7", "De-identification report uploaded.")
+        # The machine-readable counterpart the project-level aggregate is
+        # built from (see phi_finder.reporting.session_summary).
+        summary = session_summary.build_session_summary(
+            list(value_diffs.values()), n_images,
+            session_id=data_row.id, use_case=use_case,
+            run_settings=run_settings,
+        )
+        session_summary.save_session_summary(data_row, summary)
+        _log_session(data_row, "debug-dump8", "De-identification summary uploaded.")
     return None
 
 

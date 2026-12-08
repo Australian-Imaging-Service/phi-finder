@@ -93,3 +93,52 @@ def test_ps3_15_removes_private_tags_and_recurses_into_sq():
     nested_after = dataset.AnatomicRegionSequence[0]
     assert str(nested_after.PatientName) == ""  # Z
     assert nested_after.PatientID == "XXXX"  # Z/D resolved to dummy
+
+
+def _marking_records(headers):
+    return {h["tag"]: h for h in headers if h["tag"].startswith(("(0012", "(0028, 0303"))}
+
+
+def test_ps3_15_records_marking_it_replaced():
+    # A file de-identified before carries its own method codes; the marking
+    # replaces them, and that must be credited to the profile.
+    dataset = pydicom.dcmread(get_testdata_files("CT_small.dcm")[0])
+    old = pydicom.Dataset()
+    old.CodeValue = "113101"
+    old.CodingSchemeDesignator = "DCM"
+    old.CodingSchemeVersion = "01"
+    old.CodeMeaning = "Clean Pixel Data Option"
+    dataset.DeidentificationMethodCodeSequence = pydicom.Sequence([old])
+    dataset.DeidentificationMethod = "Some other tool"
+    dataset.PatientIdentityRemoved = "YES"  # already what the marking sets
+
+    headers = []
+    ps3_15.apply_basic_profile(dataset, headers)
+
+    records = _marking_records(headers)
+    assert set(records) == {str(pydicom.tag.Tag(0x00120064)),
+                            str(pydicom.tag.Tag(0x00120063))}
+    assert all(r["source"] == ps3_15.SOURCE_PS3_15 for r in records.values())
+
+
+def test_ps3_15_does_not_record_marking_added_to_a_clean_file():
+    dataset = pydicom.dcmread(get_testdata_files("CT_small.dcm")[0])
+    for keyword in ("PatientIdentityRemoved", "DeidentificationMethod",
+                    "DeidentificationMethodCodeSequence",
+                    "LongitudinalTemporalInformationModified"):
+        if keyword in dataset:
+            delattr(dataset, keyword)
+
+    headers = []
+    ps3_15.apply_basic_profile(dataset, headers)
+
+    assert _marking_records(headers) == {}
+    assert dataset.PatientIdentityRemoved == "YES"
+
+
+def test_ps3_15_does_not_record_unchanged_marking_on_rerun():
+    dataset = pydicom.dcmread(get_testdata_files("CT_small.dcm")[0])
+    ps3_15.apply_basic_profile(dataset)
+    headers = []
+    ps3_15.apply_basic_profile(dataset, headers)
+    assert _marking_records(headers) == {}

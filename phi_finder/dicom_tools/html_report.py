@@ -46,6 +46,7 @@ _SOURCE_LABELS: "dict[str, tuple[str, str]]" = {
 # ``build_html_report``), in the order they are listed. A setting with no label
 # here is still shown, under its own key.
 _RUN_SETTING_LABELS: "dict[str, str]" = {
+    "run_id": "Run ID",
     "phi_finder_version": "phi-finder version",
     "spacy_model": "spaCy model (Presidio NER)",
     "gliner_model": "GLiNER model",
@@ -162,6 +163,39 @@ def _path_label(path: tuple, leaf_name: str = "") -> str:
     return " > ".join(parts)
 
 
+def _rule_path(path: tuple) -> str:
+    """Renders an element ``path`` as its tags alone, without item indices.
+
+    Sequence items vary in number from file to file (a structured report's
+    content tree, say), so ``"Content Sequence [4] > Text Value"`` in one
+    session is the same field as ``"Content Sequence [7] > Text Value"`` in
+    another. Dropping the indices gives a key that names the field the same way
+    in every session, which is what a review decision applies to.
+
+    Parameters
+    ----------
+    path : tuple
+        An element path as produced by ``_walk_values``.
+
+    Returns
+    -------
+    str
+        The tags as ``(GGGG,EEEE)``, outermost first, joined by ``/``.
+    """
+    return "/".join(_display_tag(pydicom.tag.Tag(tag)) for tag in path[0::2])
+
+
+def _rule_location(path: tuple, leaf_name: str = "") -> str:
+    """Renders an element ``path`` as names alone, without item indices.
+
+    The readable counterpart of ``_rule_path``: e.g. ``"Content Sequence >
+    Content Sequence > Text Value"``.
+    """
+    names = [_tag_name(tag) for tag in path[0:-1:2]]
+    names.append(leaf_name or _tag_name(path[-1]))
+    return " > ".join(names)
+
+
 def snapshot_values(ds: pydicom.dataset.Dataset) -> dict:
     """Records the header values of a dataset before it is anonymised.
 
@@ -262,11 +296,13 @@ def collect_value_diffs(snapshot: dict, ds: pydicom.dataset.Dataset) -> list[dic
     Returns
     -------
     list of dict
-        One ``{"name", "tag", "location", "original", "redacted", "removed",
-        "note", "private", "source"}`` entry per changed value.
-        ``"location"`` is the element's full path
+        One ``{"name", "tag", "location", "rule_path", "rule_location",
+        "original", "redacted", "removed", "note", "private", "source"}``
+        entry per changed value. ``"location"`` is the element's full path
         through any enclosing sequences, which distinguishes same-named fields
-        in different places in the tree. ``"removed"`` is True when the element
+        in different places in the tree. ``"rule_path"`` and
+        ``"rule_location"`` are the same path without sequence item indices
+        (see ``_rule_path``), naming the field the same way in every file. ``"removed"`` is True when the element
         is gone from the dataset altogether (e.g. deleted by the PS3.15 profile,
         or the sequence holding it was emptied) rather than rewritten in place —
         both can leave no text behind, but only the latter means the value
@@ -296,6 +332,8 @@ def collect_value_diffs(snapshot: dict, ds: pydicom.dataset.Dataset) -> list[dic
             "name": name,
             "tag": _display_tag(pydicom.tag.Tag(path[-1])),
             "location": _path_label(path, name),
+            "rule_path": _rule_path(path),
+            "rule_location": _rule_location(path, name),
             "original": original,
             "redacted": redacted,
             "removed": removed,
@@ -607,7 +645,7 @@ def build_html_report(flagged_headers: list[dict],
     run_settings : dict, optional
         The software version and settings the session was de-identified with,
         listed under "Run settings" so the result can be audited or reproduced.
-        Keys in ``_RUN_SETTING_LABELS`` (``"phi_finder_version"``,
+        Keys in ``_RUN_SETTING_LABELS`` (``"run_id"``, ``"phi_finder_version"``,
         ``"spacy_model"``, ``"gliner_model"``, ``"score_threshold"``,
         ``"pixel_data"``) are shown under readable labels; any other key is
         shown as is. Values are rendered with ``str``. Defaults to no section.
