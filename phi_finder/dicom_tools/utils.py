@@ -96,6 +96,49 @@ def _build_engines(use_case: str,
     return analyser, anonymizer, image_redactor, gliner_pii
 
 
+def _run_settings(analyser: AnalyzerEngine | None,
+                  gliner_pii: UniEncoderSpanGLiNER | None,
+                  score_threshold: float,
+                  spacy_model_name: str,
+                  destroy_pixels: bool) -> dict:
+    """Describes the version and settings a session is de-identified with.
+
+    A model or threshold the use case never built an engine for is reported as
+    not used, rather than with the value passed in, so the report does not
+    claim a model ran when it did not.
+
+    Parameters
+    ----------
+    analyser : AnalyzerEngine or None
+        The Presidio analyser, as built by ``_build_engines``.
+    gliner_pii : UniEncoderSpanGLiNER or None
+        The GLiNER model, as built by ``_build_engines``.
+    score_threshold : float
+        The score threshold passed to the NER engines and the image redactor.
+    spacy_model_name : str
+        The spaCy model Presidio was built with.
+    destroy_pixels : bool
+        Whether pixel data was destroyed rather than redacted.
+
+    Returns
+    -------
+    dict
+        The ``run_settings`` for ``html_report.build_html_report``.
+    """
+    not_used = "not used"
+    return {
+        "phi_finder_version": html_report.phi_finder_version(),
+        "spacy_model": spacy_model_name if analyser is not None else not_used,
+        "gliner_model": (anonymise_dicom.GLINER_MODEL_NAME
+                         if gliner_pii is not None else not_used),
+        "score_threshold": (score_threshold
+                            if analyser is not None or gliner_pii is not None
+                            else not_used),
+        "pixel_data": ("destroyed (replaced with a blank image)" if destroy_pixels
+                       else "burned-in text redacted (Presidio image redactor)"),
+    }
+
+
 def deidentify_dicom_files(data_row: DataRow,
                            score_threshold: float=0.5,
                            spacy_model_name: str="en_core_web_lg",
@@ -268,6 +311,8 @@ def deidentify_dicom_files(data_row: DataRow,
             report_headers, n_images,
             session_id=data_row.id, use_case=use_case,
             value_diffs=list(value_diffs.values()),
+            run_settings=_run_settings(analyser, gliner_pii, score_threshold,
+                                       spacy_model_name, destroy_pixels),
         )
         html_report.save_html_report(data_row, report_html)
         _log_session(data_row, "debug-dump7", "De-identification report uploaded.")

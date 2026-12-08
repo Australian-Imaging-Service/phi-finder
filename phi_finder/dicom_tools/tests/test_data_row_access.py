@@ -156,6 +156,9 @@ def test_pipeline_generates_report(data_row: DataRow):
         contents = contents.decode("utf-8")
     assert "De-identification report" in contents
     assert "image(s) processed" in contents
+    assert "<h2>Run settings</h2>" in contents
+    assert html_report.phi_finder_version() in contents
+    assert "en_core_web_sm" in contents
 
     # Re-running the pipeline re-uses the report entry rather than duplicating it.
     utils.deidentify_dicom_files(data_row,
@@ -165,6 +168,24 @@ def test_pipeline_generates_report(data_row: DataRow):
                                  use_transformers=False,
                                  dry_run=False)
     assert _report_keys(data_row) == ["deidentification_report@deidentified"]
+
+
+def test_run_settings_mark_unused_models():
+    """A model the use case never built is reported as not used."""
+    settings = utils._run_settings(None, None, 0.7, "en_core_web_sm", True)
+    assert settings["spacy_model"] == "not used"
+    assert settings["gliner_model"] == "not used"
+    assert settings["score_threshold"] == "not used"
+    assert settings["pixel_data"].startswith("destroyed")
+    assert settings["phi_finder_version"] == html_report.phi_finder_version()
+
+
+def test_run_settings_name_models_that_ran():
+    settings = utils._run_settings(object(), object(), 0.7, "en_core_web_sm", False)
+    assert settings["spacy_model"] == "en_core_web_sm"
+    assert settings["gliner_model"] == anonymise_dicom.GLINER_MODEL_NAME
+    assert settings["score_threshold"] == 0.7
+    assert settings["pixel_data"].startswith("burned-in text redacted")
 
 
 def test_dry_run_generates_no_report(data_row: DataRow):

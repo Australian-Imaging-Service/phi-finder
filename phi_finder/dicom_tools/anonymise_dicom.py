@@ -332,8 +332,12 @@ def _build_presidio_analyser(score_threshold: float=0.5,
     return analyzer
 
 
+# Hugging Face model GLiNER is loaded from when use_transformers is on.
+GLINER_MODEL_NAME = "nvidia/gliner-pii"
+
+
 def _build_transformer() -> UniEncoderSpanGLiNER:
-    model = GLiNER.from_pretrained("nvidia/gliner-pii")#, max_length=384)
+    model = GLiNER.from_pretrained(GLINER_MODEL_NAME)#, max_length=384)
     device = torch.device('cpu')#torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
     model.to(device)
     model.eval()

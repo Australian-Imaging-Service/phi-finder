@@ -493,3 +493,36 @@ def test_read_flagged_headers_absent_tag_returns_empty():
     # A dataset never touched by phi-finder yields an empty list, not an error.
     ds = pydicom.dcmread(get_testdata_files("CT_small.dcm")[0])
     assert html_report.read_flagged_headers(ds) == []
+
+
+def test_build_html_report_lists_run_settings_in_order():
+    settings = {
+        "pixel_data": "destroyed",
+        "custom_flag": "on",
+        "score_threshold": 0.5,
+        "phi_finder_version": "9.9.9",
+    }
+    html = html_report.build_html_report([], n_images=1, run_settings=settings)
+    assert "<h2>Run settings</h2>" in html
+    assert '<tr><td>phi-finder version</td><td class="setting">9.9.9</td></tr>' in html
+    assert '<tr><td>NER score threshold</td><td class="setting">0.5</td></tr>' in html
+    # Known settings come first in their fixed order, unknown ones after.
+    order = [html.index(label) for label in
+             ("phi-finder version", "NER score threshold", "Pixel data", "custom_flag")]
+    assert order == sorted(order)
+
+
+def test_build_html_report_escapes_run_settings():
+    html = html_report.build_html_report(
+        [], n_images=1, run_settings={"<k>": "<v>"})
+    assert "<td>&lt;k&gt;</td>" in html
+    assert "&lt;v&gt;" in html
+
+
+def test_build_html_report_omits_run_settings_when_not_given():
+    html = html_report.build_html_report([], n_images=1)
+    assert "Run settings" not in html
+
+
+def test_phi_finder_version_is_reported():
+    assert html_report.phi_finder_version() not in ("", None)

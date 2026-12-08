@@ -1,5 +1,6 @@
 import difflib
 import html
+import importlib.metadata
 import json
 import re
 import tempfile
@@ -39,6 +40,30 @@ _SOURCE_LABELS: "dict[str, tuple[str, str]]" = {
     ps3_15.SOURCE_PS3_15: ("PS3.15", "pill-ps315"),
     anonymise_dicom.SOURCE_NER: ("NER model", "pill-ner"),
 }
+
+
+# Display labels for the run settings a report records (see
+# ``build_html_report``), in the order they are listed. A setting with no label
+# here is still shown, under its own key.
+_RUN_SETTING_LABELS: "dict[str, str]" = {
+    "phi_finder_version": "phi-finder version",
+    "spacy_model": "spaCy model (Presidio NER)",
+    "gliner_model": "GLiNER model",
+    "score_threshold": "NER score threshold",
+    "pixel_data": "Pixel data",
+}
+
+
+def phi_finder_version() -> str:
+    """Returns the installed phi-finder version, or ``"unknown"``.
+
+    Read from the package metadata, so it is the version that actually ran
+    rather than whatever a source checkout's ``pyproject.toml`` says.
+    """
+    try:
+        return importlib.metadata.version("phi-finder")
+    except importlib.metadata.PackageNotFoundError:
+        return "unknown"
 
 
 def _walk_values(ds: pydicom.dataset.Dataset,
@@ -439,6 +464,48 @@ def _render_field_rows(flagged_headers: list[dict]) -> str:
     return "\n".join(rows)
 
 
+def _render_run_settings(run_settings: dict) -> str:
+    """Renders the run settings as a setting/value table section.
+
+    Parameters
+    ----------
+    run_settings : dict
+        Maps a setting key to its value. Keys in ``_RUN_SETTING_LABELS`` are
+        listed first, in that order and under that label; any others follow
+        in the order given, under their own key.
+
+    Returns
+    -------
+    str
+        The section, or the empty string when there are no settings.
+    """
+    if not run_settings:
+        return ""
+    keys = [k for k in _RUN_SETTING_LABELS if k in run_settings]
+    keys += [k for k in run_settings if k not in _RUN_SETTING_LABELS]
+    rows = "\n".join(
+        f"      <tr><td>{html.escape(_RUN_SETTING_LABELS.get(key, key))}</td>"
+        f'<td class="setting">{html.escape(str(run_settings[key]))}</td></tr>'
+        for key in keys
+    )
+    return (
+        "\n    <section>\n      <h2>Run settings</h2>\n"
+        "      <p>The software version and settings this session was "
+        "de-identified with, needed to audit or reproduce the result.</p>\n"
+        '    <div class="table-wrap">\n'
+        "    <table>\n"
+        "      <thead>\n"
+        "      <tr><th>Setting</th><th>Value</th></tr>\n"
+        "      </thead>\n"
+        "      <tbody>\n"
+        f"{rows}\n"
+        "      </tbody>\n"
+        "    </table>\n"
+        "    </div>\n"
+        "    </section>"
+    )
+
+
 def _value_table(rows: str, with_values: bool = True) -> str:
     """Wraps rendered rows in a horizontally scrollable table."""
     value_headers = (
@@ -495,7 +562,8 @@ def build_html_report(flagged_headers: list[dict],
                       session_id: str | None = None,
                       use_case: str | None = None,
                       generated_at: datetime | None = None,
-                      value_diffs: list[dict] | None = None) -> str:
+                      value_diffs: list[dict] | None = None,
+                      run_settings: dict | None = None) -> str:
     """Builds a plain-language HTML de-identification report for one session.
 
     Parameters
@@ -536,6 +604,13 @@ def build_html_report(flagged_headers: list[dict],
         diffs (the same field redacted the same way in every slice) are
         de-duplicated, and at most ``_MAX_VALUES_PER_FIELD`` distinct values
         are tabulated per field. Defaults to no diffs.
+    run_settings : dict, optional
+        The software version and settings the session was de-identified with,
+        listed under "Run settings" so the result can be audited or reproduced.
+        Keys in ``_RUN_SETTING_LABELS`` (``"phi_finder_version"``,
+        ``"spacy_model"``, ``"gliner_model"``, ``"score_threshold"``,
+        ``"pixel_data"``) are shown under readable labels; any other key is
+        shown as is. Values are rendered with ``str``. Defaults to no section.
 
     Returns
     -------
@@ -728,6 +803,8 @@ def build_html_report(flagged_headers: list[dict],
     td.before {{ background: #fff5f5; color: #9b2226; }}
     td.after {{ background: #f2faf5; color: #14663a; }}
     td.profile {{ white-space: nowrap; }}
+    td.setting {{ font-family: ui-monospace, SFMono-Regular, Menlo, Consolas,
+                  monospace; font-size: 0.8rem; }}
     td.more {{ color: var(--muted); font-style: italic; }}
     td em {{ color: var(--muted); }}
     .pill, .badge {{ display: inline-block; font-size: 0.7rem; font-weight: 600;
@@ -767,6 +844,7 @@ def build_html_report(flagged_headers: list[dict],
     </div>
 {table_section}
 {diff_section}
+{_render_run_settings(run_settings or {})}
     <footer>{footer}</footer>
   </main>
 </body>
