@@ -680,7 +680,6 @@ def aggregate_reports(
         data_row: DataRow,
         summary_entry_name: str = session_summary.DEFAULT_ENTRY,
         output_entry_name: str = _DEFAULT_OUTPUT_ENTRY,
-        report_entry_name: str = "",
         embed_all_sessions: bool = False) -> None:
     """Builds the project review page from every session's summary.
 
@@ -704,10 +703,6 @@ def aggregate_reports(
         Resource path of the per-session summary entry to read.
     output_entry_name : str, optional
         Resource path to write the review page to on the constant row.
-    report_entry_name : str, optional
-        Ignored. The HTML report entry the aggregate used to read; kept only so
-        XNAT command definitions built before the aggregate read summaries,
-        which always pass it, still run.
     embed_all_sessions : bool, optional (default False)
         If True, the page shows the samples of every session instead of a
         random sample of ``MAX_SAMPLES_PER_RULE`` per rule drawn from across

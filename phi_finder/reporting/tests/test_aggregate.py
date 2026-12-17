@@ -267,13 +267,3 @@ def test_aggregate_reports_embed_all_sessions(tmp_path, monkeypatch,
     monkeypatch.setattr(aggregate, "File", _CapturingFile)
     aggregate.aggregate_reports(root, embed_all_sessions=embed_all_sessions)
     assert len(re.findall(r'<td class="session">', uploaded["page"])) == expected
-
-
-def test_aggregate_reports_accepts_legacy_report_entry_name(tmp_path, monkeypatch):
-    # Command definitions built from the old signature always pass it.
-    root = _FakeRow("root")
-    root.frameset = _FakeFrameset([_FakeRow("S1")])
-    monkeypatch.setattr(aggregate, "File", lambda path: None)
-    aggregate.aggregate_reports(
-        root, report_entry_name="deidentification_report@deidentified")
-    assert aggregate._DEFAULT_OUTPUT_ENTRY in root.entries
