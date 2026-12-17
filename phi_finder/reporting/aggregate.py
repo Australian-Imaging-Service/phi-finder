@@ -77,16 +77,22 @@ class ProjectAggregate:
     ``n_values`` values of that rule in that session, so a session that changed
     many values is represented in proportion.
 
+    With ``max_samples=None`` nothing is sampled away: every sample of every
+    session is kept, in the order the sessions were added. Memory then grows
+    with the number of sessions, so this is meant for small projects.
+
     Parameters
     ----------
-    max_samples : int, optional
+    max_samples : int or None, optional
         Most samples kept per rule. Defaults to ``MAX_SAMPLES_PER_RULE``.
+        ``None`` keeps every session's samples.
     seed : int or str, optional
         Seeds the sampling, so the same summaries in the same order give the
         same samples.
     """
 
-    def __init__(self, max_samples: int = MAX_SAMPLES_PER_RULE, seed=0):
+    def __init__(self, max_samples: "int | None" = MAX_SAMPLES_PER_RULE,
+                 seed=0):
         self.max_samples = max_samples
         self._rng = random.Random(seed)
         self._rules: "dict[str, dict]" = {}
@@ -170,7 +176,7 @@ class ProjectAggregate:
             sort_key = self._rng.random() ** (1.0 / weight)
             self._counter += 1
             item = (sort_key, self._counter, {**sample, "session_id": session_id})
-            if len(heap) < self.max_samples:
+            if self.max_samples is None or len(heap) < self.max_samples:
                 heapq.heappush(heap, item)
             elif sort_key > heap[0][0]:
                 heapq.heapreplace(heap, item)
@@ -198,11 +204,19 @@ class ProjectAggregate:
             ``"sessions_digest"``, and ``"rules"``: one entry per rule, NER
             rules first, each with its counts and up to ``max_samples``
             ``"samples"`` (``{"session_id", "location", "original",
-            "redacted"}``), in sampling order.
+            "redacted"}``), in sampling order -- or, when ``max_samples`` is
+            ``None``, every sample in the order the sessions were added.
+            ``"all_samples"`` says which of the two it is.
         """
+        keep_all = self.max_samples is None
         rules = []
         for key, rule in self._rules.items():
-            samples = [item[2] for item in sorted(self._heaps[key], reverse=True)]
+            if keep_all:
+                # In session order: the tie-breaker counts samples as added.
+                ordered = sorted(self._heaps[key], key=lambda item: item[1])
+            else:
+                ordered = sorted(self._heaps[key], reverse=True)
+            samples = [item[2] for item in ordered]
             rules.append({**rule, "samples": samples})
         rules.sort(key=lambda r: (
             _SOURCE_ORDER.get(r["source"], 2),
@@ -218,6 +232,7 @@ class ProjectAggregate:
             "n_sessions_without_summary": self.n_sessions_without_summary,
             "sessions_without_summary": list(self.sessions_without_summary),
             "sessions_digest": self.sessions_digest(),
+            "all_samples": keep_all,
             "configurations": configurations,
             "rules": rules,
         }
@@ -551,6 +566,14 @@ def render_aggregate_html(data: dict,
         for value, label in stats
     )
 
+    if data.get("all_samples"):
+        samples_note = (
+            "The samples come from every session in the project, up to "
+            f"{session_summary.MAX_SAMPLES_PER_RULE} per rule per session.")
+    else:
+        samples_note = (
+            "The samples are drawn at random from across the project.")
+
     if rules:
         tables = ""
         if standard:
@@ -569,8 +592,7 @@ def render_aggregate_html(data: dict,
             "prescribes, the same in every session; <em>NER model</em> means "
             "phi-finder's text-recognition models read each value and removed "
             "what looked like personal information, so its samples deserve a "
-            "closer look. The samples are drawn at random from across the "
-            "project.</p>\n"
+            "closer look. " + samples_note + "</p>\n"
             "      <p>Mark each rule <strong>Yes</strong> to accept it or "
             "<strong>No</strong> to reject it. A session's original files will "
             "only be overwritten if <em>every</em> rule that occurs in it was "
@@ -658,7 +680,8 @@ def aggregate_reports(
         data_row: DataRow,
         summary_entry_name: str = session_summary.DEFAULT_ENTRY,
         output_entry_name: str = _DEFAULT_OUTPUT_ENTRY,
-        report_entry_name: str = "") -> None:
+        report_entry_name: str = "",
+        embed_all_sessions: bool = False) -> None:
     """Builds the project review page from every session's summary.
 
     This is the pydra2app command entrypoint. It runs on the
@@ -685,13 +708,20 @@ def aggregate_reports(
         Ignored. The HTML report entry the aggregate used to read; kept only so
         XNAT command definitions built before the aggregate read summaries,
         which always pass it, still run.
+    embed_all_sessions : bool, optional (default False)
+        If True, the page shows the samples of every session instead of a
+        random sample of ``MAX_SAMPLES_PER_RULE`` per rule drawn from across
+        the project, so that every session can be reviewed. Meant for small
+        projects. Each session's own summary still holds at most 
+        ``session_summary.MAX_SAMPLES_PER_RULE`` samples per rule.
 
     Returns
     -------
     None : None
         The review page is uploaded to the data row; nothing is returned.
     """
-    project = ProjectAggregate()
+    project = ProjectAggregate(
+        max_samples=None if embed_all_sessions else MAX_SAMPLES_PER_RULE)
     for session in data_row.frameset.rows("session"):
         if summary_entry_name not in _entry_names(session):
             project.add_missing(session.id)

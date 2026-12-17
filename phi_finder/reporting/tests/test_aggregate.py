@@ -3,6 +3,8 @@ import re
 from datetime import datetime
 from pathlib import Path
 
+import pytest
+
 from phi_finder.reporting import aggregate, session_summary
 
 
@@ -77,6 +79,23 @@ def test_project_aggregate_caps_samples_per_rule():
     rule = project.result()["rules"][0]
     assert rule["n_values"] == 150
     assert len(rule["samples"]) == 20
+
+
+def test_project_aggregate_keeps_every_sample_without_a_cap():
+    project = aggregate.ProjectAggregate(max_samples=None)
+    for i in range(30):
+        samples = [{"location": "x", "original": f"v{i}-{j}", "redacted": ""}
+                   for j in range(5)]
+        project.add(_summary(f"S{i}", [_rule(n_values=5, samples=samples)]))
+    data = project.result()
+    assert data["all_samples"] is True
+    samples = data["rules"][0]["samples"]
+    assert len(samples) == 150
+    # In the order the sessions were added.
+    assert [s["original"] for s in samples[:6]] == \
+        ["v0-0", "v0-1", "v0-2", "v0-3", "v0-4", "v1-0"]
+    page = aggregate.render_aggregate_html(data, aggregate_id="agg1")
+    assert "from every session in the project" in page
 
 
 def test_project_aggregate_groups_run_configurations():
@@ -224,6 +243,30 @@ def test_aggregate_reports_reads_summaries_and_uploads_page(tmp_path, monkeypatc
     assert review["header"]["n_sessions"] == 1
     assert review["header"]["n_sessions_without_summary"] == 2
     assert "S2" in page and "S3" in page
+
+
+@pytest.mark.parametrize("embed_all_sessions, expected", [(False, 20), (True, 150)])
+def test_aggregate_reports_embed_all_sessions(tmp_path, monkeypatch,
+                                               embed_all_sessions, expected):
+    sessions = []
+    for i in range(30):
+        samples = [{"location": "x", "original": f"v{i}-{j}", "redacted": ""}
+                   for j in range(5)]
+        path = tmp_path / f"s{i}.json"
+        path.write_text(json.dumps(_summary(f"S{i}", [_rule(n_values=5, samples=samples)])),
+                        encoding="utf-8")
+        sessions.append(_FakeRow(f"S{i}", {session_summary.DEFAULT_ENTRY: _FakeEntry(path)}))
+    root = _FakeRow("root")
+    root.frameset = _FakeFrameset(sessions)
+    uploaded = {}
+
+    class _CapturingFile:
+        def __init__(self, path):
+            uploaded["page"] = Path(path).read_text(encoding="utf-8")
+
+    monkeypatch.setattr(aggregate, "File", _CapturingFile)
+    aggregate.aggregate_reports(root, embed_all_sessions=embed_all_sessions)
+    assert len(re.findall(r'<td class="session">', uploaded["page"])) == expected
 
 
 def test_aggregate_reports_accepts_legacy_report_entry_name(tmp_path, monkeypatch):
