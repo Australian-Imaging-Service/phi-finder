@@ -332,8 +332,25 @@ def _build_presidio_analyser(score_threshold: float=0.5,
     return analyzer
 
 
+# Hugging Face model GLiNER is loaded from when use_transformers is on.
+GLINER_MODEL_NAME = "nvidia/gliner-pii"
+# Local copy of GLINER_MODEL_NAME, used instead of downloading it from the Hub when
+# present. The pipeline image bakes the model in at this path (see the phi-finder spec
+# in the AIS pipelines repo); the environment variable overrides it.
+GLINER_MODEL_DIR_ENV = "PHI_FINDER_GLINER_MODEL_DIR"
+DEFAULT_GLINER_MODEL_DIR = "/opt/phi-finder/models/gliner-pii"
+
+
+def _gliner_model_source() -> str:
+    """The local model directory if it holds the model, otherwise the Hub model ID."""
+    model_dir = os.environ.get(GLINER_MODEL_DIR_ENV, DEFAULT_GLINER_MODEL_DIR)
+    if os.path.isfile(os.path.join(model_dir, "gliner_config.json")):
+        return model_dir
+    return GLINER_MODEL_NAME
+
+
 def _build_transformer() -> UniEncoderSpanGLiNER:
-    model = GLiNER.from_pretrained("nvidia/gliner-pii")#, max_length=384)
+    model = GLiNER.from_pretrained(_gliner_model_source())#, max_length=384)
     device = torch.device('cpu')#torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
     model.to(device)
     model.eval()
