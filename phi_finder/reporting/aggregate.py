@@ -996,7 +996,7 @@ def aggregate_reports(
         data_row: DataRow,
         summary_entry_name: str = session_summary.DEFAULT_ENTRY,
         output_entry_name: str = _DEFAULT_OUTPUT_ENTRY,
-        embed_all_sessions: bool = False) -> None:
+        max_samples_per_rule: int = MAX_SAMPLES_PER_RULE) -> None:
     """Builds the project review page from every session's summary.
 
     This is the pydra2app command entrypoint. It runs on the
@@ -1019,12 +1019,9 @@ def aggregate_reports(
         Resource path of the per-session summary entry to read.
     output_entry_name : str, optional
         Resource path to write the review page to on the constant row.
-    embed_all_sessions : bool, optional (default False)
-        If True, the page shows the samples of every session instead of a
-        random sample of ``MAX_SAMPLES_PER_RULE`` per rule drawn from across
-        the project, so that every session can be reviewed. Meant for small
-        projects. Each session's own summary still holds at most 
-        ``session_summary.MAX_SAMPLES_PER_RULE`` samples per rule.
+    max_samples_per_rule : int, optional (default 20)
+        Zero or negative shows all the samples of every
+        session instead (meant for small projects). 
 
     Returns
     -------
@@ -1032,7 +1029,7 @@ def aggregate_reports(
         The review page is uploaded to the data row; nothing is returned.
     """
     project = ProjectAggregate(
-        max_samples=None if embed_all_sessions else MAX_SAMPLES_PER_RULE)
+        max_samples=max_samples_per_rule if max_samples_per_rule > 0 else None)
     for session in data_row.frameset.rows("session"):
         if summary_entry_name not in _entry_names(session):
             project.add_missing(session.id)

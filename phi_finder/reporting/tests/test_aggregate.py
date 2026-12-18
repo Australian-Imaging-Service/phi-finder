@@ -245,9 +245,10 @@ def test_aggregate_reports_reads_summaries_and_uploads_page(tmp_path, monkeypatc
     assert "S2" in page and "S3" in page
 
 
-@pytest.mark.parametrize("embed_all_sessions, expected", [(False, 20), (True, 150)])
-def test_aggregate_reports_embed_all_sessions(tmp_path, monkeypatch,
-                                               embed_all_sessions, expected):
+@pytest.mark.parametrize("max_samples_per_rule, expected",
+                         [(None, 20), (7, 7), (0, 150), (-1, 150)])
+def test_aggregate_reports_max_samples_per_rule(tmp_path, monkeypatch,
+                                                max_samples_per_rule, expected):
     sessions = []
     for i in range(30):
         samples = [{"location": "x", "original": f"v{i}-{j}", "redacted": ""}
@@ -265,7 +266,9 @@ def test_aggregate_reports_embed_all_sessions(tmp_path, monkeypatch,
             uploaded["page"] = Path(path).read_text(encoding="utf-8")
 
     monkeypatch.setattr(aggregate, "File", _CapturingFile)
-    aggregate.aggregate_reports(root, embed_all_sessions=embed_all_sessions)
+    kwargs = {} if max_samples_per_rule is None else {
+        "max_samples_per_rule": max_samples_per_rule}
+    aggregate.aggregate_reports(root, **kwargs)
     assert len(re.findall(r'<td class="session">', uploaded["page"])) == expected
 
 
