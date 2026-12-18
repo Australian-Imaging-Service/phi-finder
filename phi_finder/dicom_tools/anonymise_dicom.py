@@ -420,6 +420,31 @@ _STRUCTURAL_TAGS = frozenset({
     Tag(0x0028, 0x0004),  # Photometric Interpretation
 })
 
+# Private attributes holding scanner settings that
+# the NER models could redact (e.g. "20180525" as a date, "MR" as name), 
+# corrupting the scanner metadata.
+_NER_SKIPPED_PRIVATE = frozenset({
+    (0x0019, "SIEMENS MR HEADER", 0x0D),   # DiffusionDirectionality
+    (0x0029, "SIEMENS CSA HEADER", 0x09),  # CSA Image Header Version
+    (0x0029, "SIEMENS CSA HEADER", 0x18),  # CSA Series Header Type
+    (0x0029, "SIEMENS CSA HEADER", 0x19),  # CSA Series Header Version
+    (0x0051, "SIEMENS MR HEADER", 0x0A),   # TA (acquisition time), "TA 00.02"
+    (0x0051, "SIEMENS MR HEADER", 0x0B),   # AcquisitionMatrixText
+    (0x0051, "SIEMENS MR HEADER", 0x0C),   # Field of view, "FoV 240*256"
+    (0x0051, "SIEMENS MR HEADER", 0x0E),   # Slice orientation, "Sag>Cor(-1.2)"
+    (0x0051, "SIEMENS MR HEADER", 0x16),   # Image type text, "p2 M/ND/NORM"
+    (0x0051, "SIEMENS MR HEADER", 0x19),   # Scan options text, "A1/IR"
+})
+
+
+def _is_ner_skipped_private(elem: dicom.dataelem.DataElement) -> bool:
+    """Checks if a private element is one of ``_NER_SKIPPED_PRIVATE``."""
+    if not elem.tag.is_private or elem.tag.is_private_creator:
+        return False
+    creator = (getattr(elem, "private_creator", None) or "").strip()
+    return (elem.tag.group, creator, elem.tag.element & 0xFF) in _NER_SKIPPED_PRIVATE
+
+
 # Standard headers that PS3.15 Table E.1-1 gives no action to, 
 # but they can hold long texts, so the NER models scan them.
 _NER_SCANNED_TAGS = frozenset({
@@ -475,6 +500,8 @@ def _anonymise_ds(ds: dicom.dataset.Dataset,
             continue
         if elem.tag.is_private_creator:
             continue  # Private creators ("SIEMENS CSA HEADER") never touched.
+        if _is_ner_skipped_private(elem):
+            continue
         if private_only and not elem.tag.is_private and elem.tag not in _NER_SCANNED_TAGS:
             continue
         if elem.VR == "PN" or elem.tag == (0x0010, 0x0010):

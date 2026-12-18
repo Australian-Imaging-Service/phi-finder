@@ -358,3 +358,18 @@ def test_render_escapes_note_changes():
     page = aggregate.render_aggregate_html(project.result(), aggregate_id="a")
     assert "<b>Dr" not in page
     assert "<del>&lt;b&gt;Dr Who&lt;/b&gt;</del><ins>XXXX</ins>" in page
+
+
+def test_long_ps315_replacement_is_decided_as_a_whole():
+    uid = "1.2.826.0.1.3680043.8.498.35939304416003656006618747446767853539"
+    samples = [{"location": "Study Instance UID", "original": uid,
+                "redacted": uid.replace("359", "416")}]
+    rule = _rule("(0020,000D)|ps3.15|replaced", free_text=True, samples=samples)
+    assert not aggregate.per_change_rule(rule)
+    project = aggregate.ProjectAggregate()
+    project.add(_summary("S1", [rule]))
+    page = aggregate.render_aggregate_html(project.result(), aggregate_id="a")
+    assert 'class="chg" role' not in page
+    assert "decided <em>change by change</em>" not in page
+    assert 'name="d0" value="accepted"' in page
+    assert "notes" not in _review_data(page)["rules"][0]

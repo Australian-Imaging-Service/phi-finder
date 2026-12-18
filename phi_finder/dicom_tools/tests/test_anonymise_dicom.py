@@ -170,6 +170,41 @@ def test_private_creator_untouched_in_standard_mode():
     assert "XXXX" in str(anonymised[priv_tag].value)
 
 
+@pytest.mark.parametrize("group, creator, offset, value", [
+    (0x0029, "SIEMENS CSA HEADER", 0x09, "20180525"),
+    (0x0029, "SIEMENS CSA HEADER", 0x18, "MR"),
+    (0x0051, "SIEMENS MR HEADER", 0x0C, "FoV 240*256"),
+    (0x0051, "SIEMENS MR HEADER", 0x16, "p2 M/ND/NORM"),
+])
+def test_scanner_settings_in_private_blocks_are_not_scanned(group, creator, offset, value):
+    dataset = pydicom.dcmread(get_testdata_files("CT_small.dcm")[0])
+    # A second block first, so the Siemens one is not at the usual (gggg,10xx).
+    dataset.private_block(group, "OTHER VENDOR", create=True).add_new(0x01, "LO", "x")
+    block = dataset.private_block(group, creator, create=True)
+    block.add_new(offset, "LO", value)
+    block.add_new(0x7F, "LO", "John Doe")  # same block, not a listed element
+    skipped_tag, scanned_tag = block.get_tag(offset), block.get_tag(0x7F)
+    assert skipped_tag.element >> 8 != 0x10
+
+    anonymised = anonymise_dicom.anonymise_image(
+        dataset, use_case="dicom_default_scan_private", spacy_model_name="en_core_web_sm")
+
+    assert anonymised[skipped_tag].value == value
+    assert "John Doe" not in str(anonymised[scanned_tag].value)
+
+
+def test_skipped_private_offsets_need_their_creator():
+    dataset = pydicom.dcmread(get_testdata_files("CT_small.dcm")[0])
+    block = dataset.private_block(0x0029, "SOME OTHER CREATOR", create=True)
+    block.add_new(0x09, "LO", "John Doe")
+    tag = block.get_tag(0x09)
+
+    anonymised = anonymise_dicom.anonymise_image(
+        dataset, use_case="dicom_default_scan_private", spacy_model_name="en_core_web_sm")
+
+    assert "John Doe" not in str(anonymised[tag].value)
+
+
 def test_build_engines_plain_ps3_15(monkeypatch):
     # Even a plain PS3.15 use case gets the NER engines: the profile has no
     # action for _NER_SCANNED_TAGS (e.g. SR Text Value), so anonymise_image

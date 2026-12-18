@@ -45,7 +45,7 @@ from pathlib import Path
 from fileformats.generic import File
 from frametree.core.row import DataRow
 
-from phi_finder.dicom_tools import html_report
+from phi_finder.dicom_tools import anonymise_dicom, html_report
 from phi_finder.reporting import session_summary
 
 
@@ -78,13 +78,16 @@ _TOKEN_RE = re.compile(r"\S+|\s+")
 def per_change_rule(rule: dict) -> bool:
     """Says whether a rule is reviewed change by change rather than as a whole.
 
-    That is a rule that rewrote free text in place, such as a clinical note in
-    which each piece of personal information was replaced by ``XXXX``: one
-    note can hold both right and wrong redactions, so each is decided on its
-    own. A rule whose values were removed or emptied leaves nothing to pick
-    from, and is decided as a whole.
+    That is a rule in which the NER models rewrote free text in place, such
+    as a clinical note in which each piece of personal information was
+    replaced by ``XXXX``: one note can hold both right and wrong redactions,
+    so each is decided on its own. A rule whose values were removed or
+    emptied leaves nothing to pick from, and a PS3.15 replacement (e.g. of a
+    long UID) swaps the whole value by a fixed rule; both are decided as a
+    whole.
     """
     return (bool(rule.get("free_text"))
+            and rule.get("source") == anonymise_dicom.SOURCE_NER
             and rule.get("action") == session_summary.ACTION_REPLACED)
 
 
