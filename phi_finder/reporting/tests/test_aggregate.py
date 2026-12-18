@@ -267,3 +267,91 @@ def test_aggregate_reports_embed_all_sessions(tmp_path, monkeypatch,
     monkeypatch.setattr(aggregate, "File", _CapturingFile)
     aggregate.aggregate_reports(root, embed_all_sessions=embed_all_sessions)
     assert len(re.findall(r'<td class="session">', uploaded["page"])) == expected
+
+
+_NOTE = "CT BRAIN. Patient John Smith, seen at Westmead on 3 May 2024. No bleed."
+_REDACTED = "CT BRAIN. Patient XXXX seen at XXXX on XXXX No bleed."
+
+
+def _note_rule(samples=None, n_values=1):
+    return _rule(
+        "(0040,A160)|ner|replaced", n_values=n_values, free_text=True,
+        samples=samples if samples is not None else [
+            {"location": "Text Value", "original": _NOTE, "redacted": _REDACTED}])
+
+
+def test_note_changes_finds_each_redaction():
+    changes = aggregate.note_changes(_NOTE, _REDACTED)
+    olds = [_NOTE[slice(*c["original_span"])] for c in changes]
+    news = [_REDACTED[slice(*c["redacted_span"])] for c in changes]
+    assert olds == ["John Smith,", "Westmead", "3 May 2024."]
+    assert news == ["XXXX", "XXXX", "XXXX"]
+
+
+@pytest.mark.parametrize("decisions, expected", [
+    (["accepted"] * 3, _REDACTED),
+    (["rejected"] * 3, _NOTE),
+    (["accepted", "rejected", "accepted"],
+     "CT BRAIN. Patient XXXX seen at Westmead on XXXX No bleed."),
+])
+def test_apply_note_decisions_restores_rejected_changes(decisions, expected):
+    assert aggregate.apply_note_decisions(_NOTE, _REDACTED, decisions) == expected
+
+
+@pytest.mark.parametrize("decisions", [["accepted"] * 2, ["accepted", "unreviewed", "accepted"]])
+def test_apply_note_decisions_refuses_incomplete_decisions(decisions):
+    with pytest.raises(ValueError):
+        aggregate.apply_note_decisions(_NOTE, _REDACTED, decisions)
+
+
+def test_note_digest_is_keyed_by_run():
+    assert aggregate.note_digest(_NOTE, _REDACTED, "r1") \
+        == aggregate.note_digest(_NOTE, _REDACTED, "r1")
+    assert aggregate.note_digest(_NOTE, _REDACTED, "r1") \
+        != aggregate.note_digest(_NOTE, _REDACTED, "r2")
+
+
+def test_render_lets_each_note_change_be_decided():
+    project = aggregate.ProjectAggregate()
+    project.add(_summary("S1", [_rule(), _note_rule()], run_id="run1"))
+    page = aggregate.render_aggregate_html(project.result(), aggregate_id="a")
+    review = _review_data(page)
+    rules = {r["key"]: r for r in review["rules"]}
+    index = [r["key"] for r in review["rules"]].index("(0040,A160)|ner|replaced")
+
+    # The note rule has clickable changes instead of a Yes/No choice...
+    assert f'name="d{index}"' not in page
+    assert page.count(f'class="chg" role="button" tabindex="0" aria-pressed="false" '
+                      f'data-rule="{index}"') == 3
+    assert f'data-bulk="accepted" data-rule="{index}"' in page
+    # ...while the other rule keeps its own.
+    assert 'value="accepted"' in page
+
+    note_rule = rules["(0040,A160)|ner|replaced"]
+    assert note_rule["n_values_shown"] == 1
+    [note] = note_rule["notes"]
+    assert note["session_id"] == "S1"
+    assert note["location"] == "Text Value"
+    assert note["digest"] == aggregate.note_digest(_NOTE, _REDACTED, "run1")
+    assert note["changes"] == aggregate.note_changes(_NOTE, _REDACTED)
+    assert "notes" not in rules["(0010,0010)|ps3.15|removed"]
+    # The export still carries no PHI.
+    assert "Smith" not in json.dumps(review)
+    assert "Westmead" not in json.dumps(review)
+
+
+def test_render_warns_when_not_every_note_is_shown():
+    project = aggregate.ProjectAggregate()
+    project.add(_summary("S1", [_note_rule(n_values=3)]))
+    page = aggregate.render_aggregate_html(project.result(), aggregate_id="a")
+    assert "Only 1 of 3 values are shown" in page
+
+
+def test_render_escapes_note_changes():
+    samples = [{"location": "x", "original": "Seen by <b>Dr Who</b> today, fine.",
+                "redacted": "Seen by XXXX today, fine."}]
+    project = aggregate.ProjectAggregate()
+    project.add(_summary("S1", [_note_rule(samples=samples)]))
+    page = aggregate.render_aggregate_html(project.result(), aggregate_id="a")
+    assert "<b>Dr" not in page
+    assert "<del>&lt;b&gt;Dr Who&lt;/b&gt;</del><ins>XXXX</ins>" in page

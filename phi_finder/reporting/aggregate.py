@@ -16,15 +16,27 @@ with its decision (accepted, rejected or unreviewed) and carries a digest of
 the session runs reviewed, so decisions cannot silently be applied to the
 output of a different run. It holds no sample values, so no PHI.
 
+Rules that rewrite free text in place (clinical notes, where the NER models
+replaced each piece of personal information with ``XXXX``) are decided per
+*change* instead (see ``per_change_rule``): every redaction in every note
+shown is accepted or rejected on its own. Their export lists, per note, each
+change's decision, its character spans and a keyed digest of the note (see
+``note_digest``), never the text. When overwriting, ``apply_note_decisions``
+rebuilds a note with its rejected changes restored to the original text; a
+note that was not shown, or has an unreviewed change, holds back its session.
+
 The page itself shows the samples, which reproduce original values, so the
 aggregate must be handled like the per-session reports.
 """
 
+import difflib
 import hashlib
 import heapq
+import hmac
 import html
 import json
 import random
+import re
 import tempfile
 import uuid
 from datetime import datetime
@@ -41,7 +53,10 @@ _DEFAULT_FILENAME = "aggregated_report.html"
 # Resource path the dataset-level aggregated report is written back under.
 _DEFAULT_OUTPUT_ENTRY = "aggregated_deidentification_report@deidentified"
 
-DECISIONS_SCHEMA_VERSION = 1
+# 2: rules decided per change carry "notes" and the decision "per_change".
+DECISIONS_SCHEMA_VERSION = 2
+DECISION_ACCEPTED = "accepted"
+DECISION_REJECTED = "rejected"
 # Most sample values shown per rule, drawn from across the whole project.
 MAX_SAMPLES_PER_RULE = 20
 # Most session ids listed by name in the page in any one list (e.g. sessions
@@ -56,6 +71,117 @@ _ACTION_LABELS = {
 # Order rules are listed in, by source: the NER model's changes first, since
 # they are the ones that need a person's judgement.
 _SOURCE_ORDER = {"ner": 0, "ps3.15": 1}
+# Word and whitespace tokens: diffs are word-level yet rebuild the exact text.
+_TOKEN_RE = re.compile(r"\S+|\s+")
+
+
+def per_change_rule(rule: dict) -> bool:
+    """Says whether a rule is reviewed change by change rather than as a whole.
+
+    That is a rule that rewrote free text in place, such as a clinical note in
+    which each piece of personal information was replaced by ``XXXX``: one
+    note can hold both right and wrong redactions, so each is decided on its
+    own. A rule whose values were removed or emptied leaves nothing to pick
+    from, and is decided as a whole.
+    """
+    return (bool(rule.get("free_text"))
+            and rule.get("action") == session_summary.ACTION_REPLACED)
+
+
+def note_changes(original: str, redacted: str) -> "list[dict]":
+    """Splits a redacted text into its individual changes.
+
+    The texts are compared word by word, as in the report; each run of words
+    that differs is one change, typically one redacted name, date or place.
+
+    Parameters
+    ----------
+    original : str
+        The text before redaction.
+    redacted : str
+        The text after redaction.
+
+    Returns
+    -------
+    list of dict
+        One ``{"original_span": [start, end], "redacted_span": [start, end]}``
+        per change, in text order: the character range the change covers in
+        each text. The text between changes is the same in both.
+    """
+    orig_tokens = _TOKEN_RE.findall(original)
+    redr_tokens = _TOKEN_RE.findall(redacted)
+    orig_offsets = [0]
+    for token in orig_tokens:
+        orig_offsets.append(orig_offsets[-1] + len(token))
+    redr_offsets = [0]
+    for token in redr_tokens:
+        redr_offsets.append(redr_offsets[-1] + len(token))
+    matcher = difflib.SequenceMatcher(a=orig_tokens, b=redr_tokens, autojunk=False)
+    return [
+        {"original_span": [orig_offsets[i1], orig_offsets[i2]],
+         "redacted_span": [redr_offsets[j1], redr_offsets[j2]]}
+        for op, i1, i2, j1, j2 in matcher.get_opcodes() if op != "equal"
+    ]
+
+
+def apply_note_decisions(original: str, redacted: str,
+                         decisions: "list[str]") -> str:
+    """Rebuilds a redacted text keeping only its accepted changes.
+
+    Parameters
+    ----------
+    original : str
+        The text before redaction.
+    redacted : str
+        The text after redaction.
+    decisions : list of str
+        ``DECISION_ACCEPTED`` or ``DECISION_REJECTED`` for each change of
+        ``note_changes(original, redacted)``, in order.
+
+    Returns
+    -------
+    str
+        ``redacted`` with every rejected change restored to the original text.
+
+    Raises
+    ------
+    ValueError
+        If there is not exactly one decision per change, or a decision is
+        neither accepted nor rejected.
+    """
+    changes = note_changes(original, redacted)
+    if len(decisions) != len(changes):
+        raise ValueError(f"{len(changes)} change(s) but {len(decisions)} decision(s)")
+    parts = []
+    position = 0
+    for change, decision in zip(changes, decisions):
+        orig_start, orig_end = change["original_span"]
+        redr_start, redr_end = change["redacted_span"]
+        # Up to the change, the two texts agree.
+        parts.append(redacted[position:redr_start])
+        if decision == DECISION_ACCEPTED:
+            parts.append(redacted[redr_start:redr_end])
+        elif decision == DECISION_REJECTED:
+            parts.append(original[orig_start:orig_end])
+        else:
+            raise ValueError(f"Undecided change: {decision!r}")
+        position = redr_end
+    parts.append(redacted[position:])
+    return "".join(parts)
+
+
+def note_digest(original: str, redacted: str, run_id: str) -> str:
+    """Identifies a note in the exported decisions without revealing it.
+
+    An HMAC-SHA256 of the note before and after redaction, keyed with the
+    run id of the session it came from. The decisions file does not hold run
+    ids, so the digest of a short value cannot be matched against guessed
+    values from that file alone; the overwrite pipeline reads the run id from
+    the session's summary and recomputes it.
+    """
+    message = json.dumps([original, redacted], ensure_ascii=False)
+    return hmac.new(run_id.encode("utf-8"), message.encode("utf-8"),
+                    hashlib.sha256).hexdigest()
 
 
 def _entry_names(row: DataRow) -> "list[str]":
@@ -124,13 +250,14 @@ class ProjectAggregate:
         session_id = str(summary.get("session_id", ""))
         self.n_sessions += 1
         self.n_images += int(summary.get("n_images") or 0)
-        self._runs.append((session_id, str(summary.get("run_id") or "")))
+        run_id = str(summary.get("run_id") or "")
+        self._runs.append((session_id, run_id))
         self._add_configuration(summary)
         rules = summary.get("rules") or []
         if not rules:
             self.n_sessions_without_changes += 1
         for rule in rules:
-            self._add_rule(session_id, rule)
+            self._add_rule(session_id, run_id, rule)
 
     def _add_configuration(self, summary: dict) -> None:
         settings = {
@@ -143,7 +270,7 @@ class ProjectAggregate:
             key, {"settings": settings, "n_sessions": 0})
         config["n_sessions"] += 1
 
-    def _add_rule(self, session_id: str, rule: dict) -> None:
+    def _add_rule(self, session_id: str, run_id: str, rule: dict) -> None:
         key = rule["key"]
         merged = self._rules.get(key)
         if merged is None:
@@ -175,7 +302,8 @@ class ProjectAggregate:
         for sample in samples:
             sort_key = self._rng.random() ** (1.0 / weight)
             self._counter += 1
-            item = (sort_key, self._counter, {**sample, "session_id": session_id})
+            item = (sort_key, self._counter,
+                    {**sample, "session_id": session_id, "run_id": run_id})
             if self.max_samples is None or len(heap) < self.max_samples:
                 heapq.heappush(heap, item)
             elif sort_key > heap[0][0]:
@@ -203,7 +331,7 @@ class ProjectAggregate:
             settings with how many sessions used it, most used first),
             ``"sessions_digest"``, and ``"rules"``: one entry per rule, NER
             rules first, each with its counts and up to ``max_samples``
-            ``"samples"`` (``{"session_id", "location", "original",
+            ``"samples"`` (``{"session_id", "run_id", "location", "original",
             "redacted"}``), in sampling order -- or, when ``max_samples`` is
             ``None``, every sample in the order the sessions were added.
             ``"all_samples"`` says which of the two it is.
@@ -246,22 +374,51 @@ def _render_value(text: str, empty_label: str) -> str:
     return _esc(text) if text else f"<em>{empty_label}</em>"
 
 
-def _render_samples(rule: dict) -> str:
+def _render_note_changes(original: str, redacted: str, index: int,
+                         note: int) -> str:
+    """Renders a word-level diff whose every change can be clicked.
+
+    Each change is a toggle carrying its rule, note and change numbers, which
+    the page script keys the reviewer's decision on.
+    """
+    parts = []
+    position = 0
+    for number, change in enumerate(note_changes(original, redacted)):
+        orig_start, orig_end = change["original_span"]
+        redr_start, redr_end = change["redacted_span"]
+        parts.append(_esc(redacted[position:redr_start]))
+        old = original[orig_start:orig_end]
+        new = redacted[redr_start:redr_end]
+        inner = (f"<del>{_esc(old)}</del>" if old else "") + \
+            (f"<ins>{_esc(new)}</ins>" if new else "")
+        parts.append(
+            f'<span class="chg" role="button" tabindex="0" aria-pressed="false" '
+            f'data-rule="{index}" data-note="{note}" data-change="{number}" '
+            'title="Click to reject this change (keep the original text); '
+            'click again to accept it">' + inner + "</span>"
+        )
+        position = redr_end
+    parts.append(_esc(redacted[position:]))
+    return "".join(parts)
+
+
+def _render_samples(index: int, rule: dict) -> str:
     """Renders a rule's samples as a small before/after table."""
     if not rule["samples"]:
         return '<span class="muted">none kept</span>'
+    per_change = per_change_rule(rule)
     rows = []
-    for sample in rule["samples"]:
+    for note, sample in enumerate(rule["samples"]):
         original = sample.get("original", "")
         redacted = sample.get("redacted", "")
         if rule["action"] == session_summary.ACTION_REMOVED:
             after = "<em>(field removed)</em>"
         else:
             after = _render_value(redacted, "(emptied)")
-        if rule["free_text"] and rule["action"] == session_summary.ACTION_REPLACED:
+        if per_change:
             # Long text reads better as one word-level diff than as two blobs.
             change = (f'<td colspan="2" class="diff">'
-                      f"{html_report._render_text_diff(original, redacted)}</td>")
+                      f"{_render_note_changes(original, redacted, index, note)}</td>")
         else:
             change = (f'<td class="before">{_render_value(original, "(blank)")}</td>'
                       f'<td class="after">{after}</td>')
@@ -269,12 +426,51 @@ def _render_samples(rule: dict) -> str:
             f'<tr><td class="session">{_esc(sample.get("session_id", ""))}</td>'
             f'<td class="loc">{_esc(sample.get("location", ""))}</td>{change}</tr>'
         )
+    shown = len(rule["samples"])
+    unshown = ""
+    if per_change and shown < rule["n_values"]:
+        unshown = (
+            f'<p class="warning">Only {shown:,} of {rule["n_values"]:,} values '
+            "are shown. Sessions whose values are not shown here cannot be "
+            "overwritten.</p>")
     return (
-        f"<details><summary>{len(rule['samples'])} sample(s)</summary>"
+        f"<details{' open' if per_change else ''}>"
+        f"<summary>{shown} sample(s)</summary>{unshown}"
         '<table class="samples"><thead><tr><th>Session</th><th>Location</th>'
         "<th>Original</th><th>After</th></tr></thead><tbody>"
         + "".join(rows) + "</tbody></table></details>"
     )
+
+
+def _render_accept(index: int, rule: dict) -> str:
+    """Renders a rule's decision cell: Yes/No, or per-change progress."""
+    if per_change_rule(rule) and rule["samples"]:
+        return (
+            f'<span class="change-progress" data-rule="{index}"></span><br>'
+            f'<button type="button" class="small" data-bulk="accepted" '
+            f'data-rule="{index}">Accept the rest</button><br>'
+            f'<button type="button" class="small" data-bulk="" '
+            f'data-rule="{index}">Reset</button>'
+        )
+    return (
+        f'<label><input type="radio" name="d{index}" value="accepted"> Yes</label> '
+        f'<label><input type="radio" name="d{index}" value="rejected"> No</label>'
+    )
+
+
+def _note_records(rule: dict) -> "list[dict]":
+    """Describes a per-change rule's notes for the export, without their text."""
+    records = []
+    for sample in rule["samples"]:
+        original = sample.get("original", "")
+        redacted = sample.get("redacted", "")
+        records.append({
+            "session_id": sample.get("session_id", ""),
+            "location": sample.get("location", ""),
+            "digest": note_digest(original, redacted, sample.get("run_id", "")),
+            "changes": note_changes(original, redacted),
+        })
+    return records
 
 
 def _render_rule_rows(rules: "list[tuple[int, dict]]") -> str:
@@ -289,11 +485,8 @@ def _render_rule_rows(rules: "list[tuple[int, dict]]") -> str:
             f'<td class="change">{_esc(_ACTION_LABELS.get(rule["action"], rule["action"]))}</td>'
             f'<td class="num">{rule["n_sessions"]:,}</td>'
             f'<td class="num">{rule["n_values"]:,}</td>'
-            f"<td>{_render_samples(rule)}</td>"
-            '<td class="accept">'
-            f'<label><input type="radio" name="d{index}" value="accepted"> Yes</label> '
-            f'<label><input type="radio" name="d{index}" value="rejected"> No</label>'
-            "</td></tr>"
+            f"<td>{_render_samples(index, rule)}</td>"
+            f'<td class="accept">{_render_accept(index, rule)}</td></tr>'
         )
     return "\n".join(rows)
 
@@ -370,6 +563,15 @@ def _render_missing(data: dict) -> str:
     )
 
 
+def _export_rule(rule: dict) -> dict:
+    """Returns a rule as the page embeds it for the export: no sample values."""
+    exported = {k: v for k, v in rule.items() if k != "samples"}
+    if per_change_rule(rule) and rule["samples"]:
+        exported["n_values_shown"] = len(rule["samples"])
+        exported["notes"] = _note_records(rule)
+    return exported
+
+
 def _script_json(value: object) -> str:
     """Serialises ``value`` for embedding in a ``<script>`` element."""
     return json.dumps(value, ensure_ascii=False).replace("</", "<\\/")
@@ -419,10 +621,23 @@ _CSS = """
     td em { color: var(--muted); }
     tr.accepted > td.accept { background: #eaf6ee; }
     tr.rejected > td.accept { background: #fdecec; }
+    tr.partial > td.accept { background: #fff8e6; }
     table.samples { margin-top: .4rem; font-size: .8rem; min-width: 30rem; }
     td.diff { white-space: pre-wrap; }
     del { background: #ffdcdc; color: #8a1c22; }
     ins { background: #d6f5e0; color: #14663a; text-decoration: none; }
+    .chg { cursor: pointer; border-radius: 3px; padding: 0 1px;
+           box-shadow: 0 0 0 1px #b8bec7;
+           -webkit-box-decoration-break: clone; box-decoration-break: clone; }
+    .chg:hover, .chg:focus { box-shadow: 0 0 0 2px var(--accent); outline: none; }
+    .chg.accepted { box-shadow: 0 0 0 2px #2e9e5b; }
+    .chg.accepted del { opacity: .55; }
+    .chg.rejected { box-shadow: 0 0 0 2px #c0392b; }
+    .chg.rejected del { text-decoration: none; background: #fff1b8; color: var(--ink); }
+    .chg.rejected ins { text-decoration: line-through; opacity: .45; }
+    .legend .chg { cursor: default; }
+    .change-progress { display: inline-block; min-width: 9rem; max-width: 11rem;
+                       white-space: normal; font-size: .8rem; color: var(--muted); }
     .pill { display: inline-block; font-size: .7rem; font-weight: 600;
             padding: .05rem .45rem; border-radius: 999px; white-space: nowrap; }
     .pill-ps315 { background: #e9f0fa; color: #24547f; border: 1px solid #cbdcf2; }
@@ -435,6 +650,7 @@ _CSS = """
              border: 1px solid var(--line); border-radius: 6px; background: #f8fafc;
              cursor: pointer; }
     button.primary { background: var(--accent); color: #fff; border-color: var(--accent); }
+    button.small { font-size: .75rem; padding: .15rem .5rem; margin-top: .3rem; }
     input[type=text] { font: inherit; padding: .35rem .5rem;
                        border: 1px solid var(--line); border-radius: 6px; }
     #progress { color: var(--muted); font-size: .85rem; }
@@ -445,9 +661,26 @@ _CSS = """
 _SCRIPT = """
 (function () {
   const data = JSON.parse(document.getElementById("review-data").textContent);
+  // Per-change decisions, keyed "rule-note-change": "accepted" or "rejected".
+  const changes = {};
   let unsaved = false;
 
+  function changeKey(i, j, k) { return i + "-" + j + "-" + k; }
+  function eachChange(rule, i, fn) {
+    (rule.notes || []).forEach(function (note, j) {
+      note.changes.forEach(function (change, k) { fn(changeKey(i, j, k), j, k); });
+    });
+  }
+  function changeCounts(rule, i) {
+    const counts = { accepted: 0, rejected: 0, unreviewed: 0 };
+    eachChange(rule, i, function (key) { counts[changes[key] || "unreviewed"] += 1; });
+    return counts;
+  }
   function decisionOf(i) {
+    const rule = data.rules[i];
+    if (rule.notes) {
+      return changeCounts(rule, i).unreviewed ? "unreviewed" : "per_change";
+    }
     const checked = document.querySelector('input[name="d' + i + '"]:checked');
     return checked ? checked.value : "unreviewed";
   }
@@ -456,20 +689,52 @@ _SCRIPT = """
     data.rules.forEach(function (rule, i) {
       const decision = decisionOf(i);
       const row = document.querySelector('tr[data-index="' + i + '"]');
-      row.classList.toggle("accepted", decision === "accepted");
-      row.classList.toggle("rejected", decision === "rejected");
+      let rowClass = decision;
+      if (rule.notes) {
+        const counts = changeCounts(rule, i);
+        const total = counts.accepted + counts.rejected + counts.unreviewed;
+        rowClass = counts.unreviewed ? "" : counts.rejected ? "partial" : "accepted";
+        row.querySelector(".change-progress").textContent =
+          (total - counts.unreviewed) + " of " + total + " change(s) decided, " +
+          counts.rejected + " rejected";
+      }
+      row.classList.toggle("accepted", rowClass === "accepted");
+      row.classList.toggle("rejected", rowClass === "rejected");
+      row.classList.toggle("partial", rowClass === "partial");
       if (decision !== "unreviewed") reviewed += 1;
+    });
+    document.querySelectorAll(".chg[data-rule]").forEach(function (el) {
+      const value = changes[changeKey(el.dataset.rule, el.dataset.note, el.dataset.change)];
+      el.classList.toggle("accepted", value === "accepted");
+      el.classList.toggle("rejected", value === "rejected");
+      el.setAttribute("aria-pressed", value === "rejected" ? "true" : "false");
     });
     document.getElementById("progress").textContent =
       reviewed + " of " + data.rules.length + " rule(s) reviewed";
   }
+  // value "accepted" or "rejected" sets every change; "" clears them all;
+  // onlyUnreviewed leaves changes already decided as they are.
+  function setChanges(i, value, onlyUnreviewed) {
+    eachChange(data.rules[i], i, function (key) {
+      if (onlyUnreviewed && changes[key]) return;
+      if (value) { changes[key] = value; } else { delete changes[key]; }
+    });
+  }
   function setAll(filter, value) {
     data.rules.forEach(function (rule, i) {
       if (!filter(rule)) return;
+      if (rule.notes) { setChanges(i, value, false); return; }
       document.querySelectorAll('input[name="d' + i + '"]').forEach(function (input) {
         input.checked = input.value === value;
       });
     });
+    unsaved = true;
+    refresh();
+  }
+  // A change starts undecided; clicking rejects it, clicking again accepts it.
+  function toggleChange(el) {
+    const key = changeKey(el.dataset.rule, el.dataset.note, el.dataset.change);
+    changes[key] = changes[key] === "rejected" ? "accepted" : "rejected";
     unsaved = true;
     refresh();
   }
@@ -478,6 +743,23 @@ _SCRIPT = """
     if (event.target.name && /^d\\d+$/.test(event.target.name)) {
       unsaved = true;
       refresh();
+    }
+  });
+  document.addEventListener("click", function (event) {
+    const chg = event.target.closest(".chg[data-rule]");
+    if (chg) { toggleChange(chg); return; }
+    const bulk = event.target.closest("button[data-bulk]");
+    if (bulk) {
+      setChanges(Number(bulk.dataset.rule), bulk.dataset.bulk, bulk.dataset.bulk !== "");
+      unsaved = true;
+      refresh();
+    }
+  });
+  document.addEventListener("keydown", function (event) {
+    const chg = event.target.closest && event.target.closest(".chg[data-rule]");
+    if (chg && (event.key === "Enter" || event.key === " ")) {
+      event.preventDefault();
+      toggleChange(chg);
     }
   });
   document.getElementById("accept-ps315").addEventListener("click", function () {
@@ -494,12 +776,26 @@ _SCRIPT = """
       return;
     }
     const rules = data.rules.map(function (rule, i) {
-      return Object.assign({}, rule, { decision: decisionOf(i) });
+      const out = Object.assign({}, rule, { decision: decisionOf(i) });
+      if (rule.notes) {
+        out.change_counts = changeCounts(rule, i);
+        out.notes = rule.notes.map(function (note, j) {
+          return Object.assign({}, note, {
+            changes: note.changes.map(function (change, k) {
+              return Object.assign({}, change, {
+                decision: changes[changeKey(i, j, k)] || "unreviewed"
+              });
+            })
+          });
+        });
+      }
+      return out;
     });
-    const counts = { accepted: 0, rejected: 0, unreviewed: 0 };
+    const counts = { accepted: 0, rejected: 0, per_change: 0, unreviewed: 0 };
     rules.forEach(function (rule) { counts[rule.decision] += 1; });
     if (counts.unreviewed && !confirm(counts.unreviewed + " rule(s) have not been " +
-        "reviewed. Sessions containing them will not be overwritten. Export anyway?")) {
+        "fully reviewed. Sessions containing them will not be overwritten. " +
+        "Export anyway?")) {
       return;
     }
     const out = Object.assign({}, data.header, {
@@ -574,6 +870,25 @@ def render_aggregate_html(data: dict,
         samples_note = (
             "The samples are drawn at random from across the project.")
 
+    if any(per_change_rule(r) and r["samples"] for r in rules):
+        notes_help = (
+            "      <p>Rules that rewrote free text, such as clinical notes, are "
+            "decided <em>change by change</em> instead. Each redaction is a "
+            "change: click it to <strong>reject</strong> it, which keeps the "
+            "original text there, and click again to accept it. "
+            "<strong>Accept the rest</strong> accepts every change of the rule "
+            "not yet decided. Rejecting a change does not hold its session "
+            "back: the note is overwritten with only its accepted changes. A "
+            "note with an undecided change, or one not shown here, holds back "
+            'its session.</p>\n      <p class="legend">'
+            '<span class="chg"><del>John Smith</del><ins>XXXX</ins></span> '
+            'undecided &middot; <span class="chg accepted"><del>John Smith'
+            '</del><ins>XXXX</ins></span> accepted &middot; <span class="chg '
+            'rejected"><del>John Smith</del><ins>XXXX</ins></span> rejected '
+            "(original kept)</p>\n"
+        )
+    else:
+        notes_help = ""
     if rules:
         tables = ""
         if standard:
@@ -598,6 +913,7 @@ def render_aggregate_html(data: dict,
             "only be overwritten if <em>every</em> rule that occurs in it was "
             "accepted; a rejected or unreviewed rule holds back every session "
             "it occurs in.</p>\n"
+            + notes_help +
             '      <p class="warning">The samples reproduce original values, '
             "including personal information, and must be handled "
             "accordingly.</p>\n"
@@ -616,10 +932,12 @@ def render_aggregate_html(data: dict,
     export = (
         "\n    <section>\n      <h2>Export decisions</h2>\n"
         "      <p>Downloads the decisions as JSON: every rule with its decision "
-        "(<em>accepted</em>, <em>rejected</em> or <em>unreviewed</em>), the "
-        "reviewer, and a fingerprint of the session runs reviewed here. It "
-        "contains no sample values. Decisions are not saved anywhere else: "
-        "export them before closing this page.</p>\n"
+        "(<em>accepted</em>, <em>rejected</em>, <em>unreviewed</em>, or "
+        "<em>per_change</em> for a rule decided change by change, which also "
+        "lists each change's decision), the reviewer, and a fingerprint of the "
+        "session runs reviewed here. It contains no sample values. Decisions "
+        "are not saved anywhere else: export them before closing this page."
+        "</p>\n"
         '      <div class="toolbar"><label>Reviewer '
         '<input type="text" id="reviewer" autocomplete="name"></label>'
         '<button type="button" class="primary" id="export">'
@@ -638,9 +956,7 @@ def render_aggregate_html(data: dict,
     }
     script_data = {
         "header": header,
-        "rules": [
-            {k: v for k, v in rule.items() if k != "samples"} for rule in rules
-        ],
+        "rules": [_export_rule(rule) for rule in rules],
     }
     footer = (
         "Generated by phi-finder " + _esc(html_report.phi_finder_version())
